@@ -27,10 +27,6 @@ jobs:
           chmod +x ~/.local/bin/yq
           echo "$HOME/.local/bin" >> $GITHUB_PATH
 
-      - name: 赋予脚本执行权限
-        if: ${{ github.event.inputs.src_img != '' }}
-        run: chmod +x .github/scripts/init-plan.sh
-
       - name: 初始化模式 - 解析镜像、生成分片计划 plan.yaml
         if: ${{ github.event.inputs.src_img != '' }}
         run: |
@@ -44,7 +40,25 @@ jobs:
           skopeo copy "docker://${IMG}" "oci:./oci-image"
           umoci unpack --rootless --image ./oci-image "${TMP_ROOTFS}"
 
-          .github/scripts/init-plan.sh "${IMG}" "${PLAN_PATH}" "${TMP_ROOTFS}"
+          # 直接echo输出基础json，不使用heredoc！
+          echo '{ "image": "", "chunk_rule": { "max_chunk_size": "50MB", "max_dir_level": 2 }, "chunks": [] }' > "${PLAN_PATH}"
+          yq -i ".image = \"${IMG}\"" "${PLAN_PATH}"
+
+          CHUNK_ARRAY=()
+          while IFS= read -r dir; do
+            dir_rel="${dir#${TMP_ROOTFS}}"
+            du_kb=$(du -s "${dir}" | awk '{print $1}')
+            du_mb=$(( du_kb / 1024 ))
+            id=$(echo "${dir_rel}" | tr '/' '_' | sed 's/^_//')
+            item=$(jq -n \
+              --arg id "${id}" \
+              --arg path "${dir_rel}" \
+              --arg size "${du_mb}M" \
+              '{id:$id, path:$path, size:$size, status:"pending", repo:"", release_url:"", sha256:""}')
+            CHUNK_ARRAY+=("${item}")
+          done < <(find "${TMP_ROOTFS}" -mindepth 2 -maxdepth 2 -type d | sort)
+
+          printf '%s\n' "${CHUNK_ARRAY[@]}" | jq -s '.' | yq -i ".chunks = input" "${PLAN_PATH}"
 
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
