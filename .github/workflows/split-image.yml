@@ -43,8 +43,8 @@ jobs:
           rm -rf "${TMP_ROOTFS}" ./oci-image ./image.tar
           mkdir -p "${TMP_ROOTFS}" ./oci-image
 
-          # 老skopeo兼容方案：oci-archive中转，避开tag bug
-          timeout 300 skopeo copy "docker://${IMG}" "oci-archive:./image.tar"
+          # 关键：oci-archive 后面带上占位tag :tmp/img:v1，避免skopeo自动找latest
+          timeout 300 skopeo copy "docker://${IMG}" "oci-archive:./image.tar:tmp/img:v1"
           tar -xf ./image.tar -C ./oci-image
           rm ./image.tar
 
@@ -94,7 +94,7 @@ jobs:
           rm -rf ./oci-image ./image.tar
           mkdir -p ./oci-image
 
-          timeout 300 skopeo copy "docker://${IMG}" "oci-archive:./image.tar"
+          timeout 300 skopeo copy "docker://${IMG}" "oci-archive:./image.tar:tmp/img:v1"
           tar -xf ./image.tar -C ./oci-image
           rm ./image.tar
 
