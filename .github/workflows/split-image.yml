@@ -43,7 +43,8 @@ jobs:
           rm -rf "${TMP_ROOTFS}" ./oci-image
           mkdir -p "${TMP_ROOTFS}" ./oci-image
 
-          timeout 300 skopeo copy "docker://${IMG}" "oci:./oci-image"
+          # 重点：--no-tags 修复老skopeo向oci目录写latest标签的bug
+          timeout 300 skopeo copy --no-tags "docker://${IMG}" "oci:./oci-image"
           timeout 240 umoci unpack --rootless --image ./oci-image "${TMP_ROOTFS}"
 
           echo '{ "image": "", "chunk_rule": { "max_chunk_size": "50MB", "max_dir_level": 2 }, "chunks": [] }' > "${PLAN_PATH}"
@@ -89,7 +90,7 @@ jobs:
           echo "IMG = ${IMG}"
           rm -rf ./oci-image
           mkdir -p ./oci-image
-          timeout 300 skopeo copy "docker://${IMG}" "oci:./oci-image"
+          timeout 300 skopeo copy --no-tags "docker://${IMG}" "oci:./oci-image"
           timeout 240 umoci unpack --rootless --image ./oci-image "${TMP_ROOTFS}"
 
           pending_ids=$(yq -r '[.chunks[] | select(.status == "pending") | .id] | .[:4] | join(" ")' "${PLAN_PATH}")
