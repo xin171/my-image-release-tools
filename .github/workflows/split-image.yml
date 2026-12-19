@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       src_img:
-        description: '镜像地址，初始化模式填写；接力运行留空'
+        description: '镜像完整地址（示例：ghcr.io/openhands/agent-canvas:pr-20921，不要写latest）'
         required: false
 
 permissions:
@@ -36,6 +36,8 @@ jobs:
         run: |
           set -euo pipefail
           IMG="${{ github.event.inputs.src_img }}"
+          echo "==== DEBUG 本次输入镜像 ===="
+          echo "IMG = ${IMG}"
           PLAN_PATH=".github/plan.yaml"
           TMP_ROOTFS="./tmp-rootfs"
           rm -rf "${TMP_ROOTFS}" ./oci-image
@@ -83,6 +85,8 @@ jobs:
           RUN_ID="${{ github.run_id }}"
 
           IMG=$(yq '.image' "${PLAN_PATH}")
+          echo "==== DEBUG 从plan读取镜像 ===="
+          echo "IMG = ${IMG}"
           rm -rf ./oci-image
           mkdir -p ./oci-image
           timeout 300 skopeo copy "docker://${IMG}" "oci:./oci-image"
