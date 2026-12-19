@@ -12,23 +12,25 @@ permissions:
 jobs:
   split:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 12
     steps:
       - name: 检出本仓库代码
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: 安装依赖 skopeo umoci coreutils jq zstd git yq
+      - name: 安装依赖 skopeo umoci jq zstd + yq
         run: |
           sudo apt-get update
           sudo apt-get install -y skopeo umoci coreutils jq zstd git
           wget https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64 -O ~/.local/bin/yq
           chmod +x ~/.local/bin/yq
           echo "$HOME/.local/bin" >> $GITHUB_PATH
+          which yq
 
       - name: 初始化模式 - 解析镜像、生成分片计划 plan.yaml
         if: ${{ github.event.inputs.src_img != '' }}
+        timeout-minutes: 6
         run: |
           set -euo pipefail
           IMG="${{ github.event.inputs.src_img }}"
@@ -37,10 +39,9 @@ jobs:
           rm -rf "${TMP_ROOTFS}" ./oci-image
           mkdir -p "${TMP_ROOTFS}" ./oci-image
 
-          skopeo copy "docker://${IMG}" "oci:./oci-image"
-          umoci unpack --rootless --image ./oci-image "${TMP_ROOTFS}"
+          timeout 300 skopeo copy "docker://${IMG}" "oci:./oci-image"
+          timeout 240 umoci unpack --rootless --image ./oci-image "${TMP_ROOTFS}"
 
-          # 直接echo输出基础json，不使用heredoc！
           echo '{ "image": "", "chunk_rule": { "max_chunk_size": "50MB", "max_dir_level": 2 }, "chunks": [] }' > "${PLAN_PATH}"
           yq -i ".image = \"${IMG}\"" "${PLAN_PATH}"
 
@@ -68,6 +69,7 @@ jobs:
 
       - name: 接力模式 - 读取plan，拾取前4个pending任务打包
         if: ${{ github.event.inputs.src_img == '' }}
+        timeout-minutes: 6
         run: |
           set -euo pipefail
           PLAN_PATH=".github/plan.yaml"
@@ -81,8 +83,8 @@ jobs:
           IMG=$(yq '.image' "${PLAN_PATH}")
           rm -rf ./oci-image
           mkdir -p ./oci-image
-          skopeo copy "docker://${IMG}" "oci:./oci-image"
-          umoci unpack --rootless --image ./oci-image "${TMP_ROOTFS}"
+          timeout 300 skopeo copy "docker://${IMG}" "oci:./oci-image"
+          timeout 240 umoci unpack --rootless --image ./oci-image "${TMP_ROOTFS}"
 
           pending_ids=$(yq -r '[.chunks[] | select(.status == "pending") | .id] | .[:4] | join(" ")' "${PLAN_PATH}")
           if [ -z "${pending_ids}" ]; then
