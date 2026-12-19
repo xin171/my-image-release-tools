@@ -1,0 +1,199 @@
+name: 镜像二级目录分片打包 Worker
+on:
+  workflow_dispatch:
+    inputs:
+      src_img:
+        description: '镜像地址，初始化模式填写；接力运行留空'
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  split:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 检出本仓库代码
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 安装依赖 skopeo umoci coreutils jq zstd git yq
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y skopeo umoci coreutils jq zstd git
+          wget https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64 -O ~/.local/bin/yq
+          chmod +x ~/.local/bin/yq
+          echo "$HOME/.local/bin" >> $GITHUB_PATH
+
+      - name: 初始化模式 - 解析镜像、生成分片计划 plan.yaml
+        if: ${{ github.event.inputs.src_img != '' }}
+        run: |
+          set -euo pipefail
+          IMG="${{ github.event.inputs.src_img }}"
+          PLAN_PATH=".github/plan.yaml"
+          TMP_ROOTFS="./tmp-rootfs"
+          rm -rf "${TMP_ROOTFS}" ./oci-image
+          mkdir -p "${TMP_ROOTFS}" ./oci-image
+
+          # 拉取镜像到 oci 格式
+          skopeo copy "docker://${IMG}" "oci:./oci-image"
+          # 解压成完整 rootfs
+          umoci unpack --rootless --image ./oci-image "${TMP_ROOTFS}"
+
+          cat > "${PLAN_PATH}" <<EOF
+image: ${IMG}
+chunk_rule:
+  max_chunk_size: "50MB"
+  max_dir_level: 2
+chunks: []
+EOF
+
+          # 遍历：只到二级目录
+          chunks=()
+          while IFS= read -r dir; do
+            dir_rel="${dir#${TMP_ROOTFS}}"
+            du_kb=$(du -s "${dir}" | awk '{print $1}')
+            du_mb=$(( du_kb / 1024 ))
+            # 简单逻辑：>50M 在目录内文件分组，<=50M 整个目录作为一个chunk
+            if [ "${du_mb}" -le 50 ]; then
+              id=$(echo "${dir_rel}" | tr '/' '_' | sed 's/^_//')
+              chunks+=("- id: ${id}
+  path: ${dir_rel}
+  size: ${du_mb}M
+  status: pending
+  repo: ""
+  release_url: ""
+  sha256: ""
+")
+            else
+              # 目录大于50MB，目录内按文件顺序分组，每组<=50M，不切文件
+              sub_idx=1
+              cur_size=0
+              cur_files=()
+              while IFS= read -r f; do
+                f_size_kb=$(du -s "${f}" | awk '{print $1}')
+                f_rel="${f#${TMP_ROOTFS}}"
+                if (( cur_size + f_size_kb > 50*1024 )); then
+                  sub_id=$(echo "${dir_rel}" | tr '/' '_' | sed 's/^_//')_${sub_idx}
+                  chunks+=("- id: ${sub_id}
+  path: ${dir_rel}
+  sub_group_files: ${cur_files[*]}
+  size: $(( cur_size / 1024 ))M
+  status: pending
+  repo: ""
+  release_url: ""
+  sha256: ""
+")
+                  cur_size=${f_size_kb}
+                  cur_files=("${f_rel}")
+                  sub_idx=$((sub_idx+1))
+                else
+                  cur_size=$(( cur_size + f_size_kb ))
+                  cur_files+=("${f_rel}")
+                fi
+              done < <(find "${dir}" -maxdepth 1 -type f | sort)
+              # 最后一组
+              if (( ${#cur_files[@]} > 0 )); then
+                sub_id=$(echo "${dir_rel}" | tr '/' '_' | sed 's/^_//')_${sub_idx}
+                chunks+=("- id: ${sub_id}
+  path: ${dir_rel}
+  sub_group_files: ${cur_files[*]}
+  size: $(( cur_size / 1024 ))M
+  status: pending
+  repo: ""
+  release_url: ""
+  sha256: ""
+")
+              fi
+            fi
+          done < <(find "${TMP_ROOTFS}" -mindepth 2 -maxdepth 2 -type d | sort)
+
+          # 追加到plan
+          {
+            echo "chunks:"
+            for line in "${chunks[@]}"; do
+              echo "${line}"
+            done
+          } >> "${PLAN_PATH}"
+
+          # 提交初始plan
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          git add "${PLAN_PATH}"
+          git commit -m "init plan from ${IMG}"
+          git push
+
+      - name: 接力模式 - 读取plan，拾取前4个pending任务打包
+        if: ${{ github.event.inputs.src_img == '' }}
+        run: |
+          set -euo pipefail
+          PLAN_PATH=".github/plan.yaml"
+          OUT_DIR="./output"
+          TMP_ROOTFS="./tmp-rootfs"
+          mkdir -p "${OUT_DIR}" "${TMP_ROOTFS}"
+          rm -rf "${OUT_DIR}"/*
+          REPO_FULL="${{ github.repository }}"
+          RUN_ID="${{ github.run_id }}"
+
+          # 读取image地址，重新下载解压镜像（接力模式也要还原rootfs用于打包目录）
+          IMG=$(yq '.image' "${PLAN_PATH}")
+          rm -rf ./oci-image
+          mkdir -p ./oci-image
+          skopeo copy "docker://${IMG}" "oci:./oci-image"
+          umoci unpack --rootless --image ./oci-image "${TMP_ROOTFS}"
+
+          # 取出前4个 pending 的chunk id
+          pending_ids=$(yq -r '[.chunks[] | select(.status == "pending") | .id] | .[:4] | join(" ")' "${PLAN_PATH}")
+          if [ -z "${pending_ids}" ]; then
+            echo "✅ 没有剩余pending任务，全部完成"
+            exit 0
+          fi
+          echo "本次处理分片ID列表: ${pending_ids}"
+
+          SHA_LIST="${OUT_DIR}/sha256sums.txt"
+          > "${SHA_LIST}"
+
+          for cid in ${pending_ids}; do
+            # 读取chunk配置
+            chunk_path=$(yq -r ".chunks[] | select(.id == \"${cid}\") | .path" "${PLAN_PATH}")
+            sub_files=$(yq -r ".chunks[] | select(.id == \"${cid}\") | .sub_group_files" "${PLAN_PATH}")
+            dst_tar="${OUT_DIR}/chunk_${cid}.tar"
+            dst_zst="${OUT_DIR}/chunk_${cid}.zst"
+
+            if [ "${sub_files}" = "null" ]; then
+              # 整目录打包
+              tar -C "${TMP_ROOTFS}" -cf "${dst_tar}" "${chunk_path#/}"
+            else
+              # 目录内文件分组打包
+              read -ra f_arr <<< "${sub_files}"
+              tar -C "${TMP_ROOTFS}" -cf "${dst_tar}" "${f_arr[@]/#\//}"
+            fi
+            zstd --rm "${dst_tar}"
+            sha=$(sha256sum "${dst_zst}" | awk '{print $1}')
+            echo "${sha}  chunk_${cid}.zst" >> "${SHA_LIST}"
+
+            # 更新plan内状态
+            dl_url="https://github.com/${REPO_FULL}/releases/download/auto-img-${RUN_ID}/chunk_${cid}.zst"
+            yq -i "(.chunks[] | select(.id == \"${cid}\")).status = \"done\"" "${PLAN_PATH}"
+            yq -i "(.chunks[] | select(.id == \"${cid}\")).repo = \"${REPO_FULL}\"" "${PLAN_PATH}"
+            yq -i "(.chunks[] | select(.id == \"${cid}\")).release_url = \"${dl_url}\"" "${PLAN_PATH}"
+            yq -i "(.chunks[] | select(.id == \"${cid}\")).sha256 = \"${sha}\"" "${PLAN_PATH}"
+          done
+
+          # 提交更新后的plan.yaml
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          git add "${PLAN_PATH}"
+          git commit -m "mark 4 chunks done, run_id:${RUN_ID}" || echo "plan无变更，跳过commit"
+          git push
+
+      - name: 上传本轮产物到Release（仅output目录，不含源码、plan）
+        uses: softprops/action-gh-release@v2
+        if: ${{ github.event.inputs.src_img == '' }}
+        with:
+          tag_name: auto-img-${{ github.run_id }}
+          name: 镜像分片 run-${{ github.run_id }}
+          files: output/*
+          generate_release_notes: false
