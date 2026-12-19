@@ -40,11 +40,14 @@ jobs:
           echo "IMG = ${IMG}"
           PLAN_PATH=".github/plan.yaml"
           TMP_ROOTFS="./tmp-rootfs"
-          rm -rf "${TMP_ROOTFS}" ./oci-image
+          rm -rf "${TMP_ROOTFS}" ./oci-image ./image.tar
           mkdir -p "${TMP_ROOTFS}" ./oci-image
 
-          # 重点：--no-tags 修复老skopeo向oci目录写latest标签的bug
-          timeout 300 skopeo copy --no-tags "docker://${IMG}" "oci:./oci-image"
+          # 老skopeo兼容方案：oci-archive中转，避开tag bug
+          timeout 300 skopeo copy "docker://${IMG}" "oci-archive:./image.tar"
+          tar -xf ./image.tar -C ./oci-image
+          rm ./image.tar
+
           timeout 240 umoci unpack --rootless --image ./oci-image "${TMP_ROOTFS}"
 
           echo '{ "image": "", "chunk_rule": { "max_chunk_size": "50MB", "max_dir_level": 2 }, "chunks": [] }' > "${PLAN_PATH}"
@@ -88,9 +91,13 @@ jobs:
           IMG=$(yq '.image' "${PLAN_PATH}")
           echo "==== DEBUG 从plan读取镜像 ===="
           echo "IMG = ${IMG}"
-          rm -rf ./oci-image
+          rm -rf ./oci-image ./image.tar
           mkdir -p ./oci-image
-          timeout 300 skopeo copy --no-tags "docker://${IMG}" "oci:./oci-image"
+
+          timeout 300 skopeo copy "docker://${IMG}" "oci-archive:./image.tar"
+          tar -xf ./image.tar -C ./oci-image
+          rm ./image.tar
+
           timeout 240 umoci unpack --rootless --image ./oci-image "${TMP_ROOTFS}"
 
           pending_ids=$(yq -r '[.chunks[] | select(.status == "pending") | .id] | .[:4] | join(" ")' "${PLAN_PATH}")
