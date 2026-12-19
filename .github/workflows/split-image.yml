@@ -19,10 +19,10 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: 安装依赖 umoci jq zstd yq
+      - name: 安装依赖 skopeo umoci jq zstd yq
         run: |
           sudo apt-get update
-          sudo apt-get install -y umoci coreutils jq zstd git
+          sudo apt-get install -y skopeo umoci coreutils jq zstd git
           
           mkdir -p /usr/local/bin
           wget -v https://github.com/mikefarah/yq/releases/download/v4.44.3/yq_linux_amd64 -O /usr/local/bin/yq
@@ -39,15 +39,16 @@ jobs:
           echo "IMG = ${IMG}"
           PLAN_PATH=".github/plan.yaml"
           TMP_ROOTFS="./tmp-rootfs"
-          rm -rf "${TMP_ROOTFS}" ./docker-image.tar
-          mkdir -p "${TMP_ROOTFS}"
+          rm -rf "${TMP_ROOTFS}" ./docker-image.tar ./oci-image
+          mkdir -p "${TMP_ROOTFS}" ./oci-image
 
-          # docker 拉取 + 导出，完全避开 skopeo
           docker pull "${IMG}"
           docker save -o ./docker-image.tar "${IMG}"
+          # 关键：docker-archive → oci目录，不会触发tag报错
+          skopeo copy docker-archive:./docker-image.tar oci:./oci-image
+          rm ./docker-image.tar
 
-          # umoci 从 docker tar 包解压根文件系统
-          umoci unpack --rootless --image docker-archive:./docker-image.tar "${TMP_ROOTFS}"
+          umoci unpack --rootless --image ./oci-image "${TMP_ROOTFS}"
 
           echo '{ "image": "", "chunk_rule": { "max_chunk_size": "50MB", "max_dir_level": 2 }, "chunks": [] }' > "${PLAN_PATH}"
           yq -i ".image = \"${IMG}\"" "${PLAN_PATH}"
@@ -90,11 +91,15 @@ jobs:
           IMG=$(yq '.image' "${PLAN_PATH}")
           echo "==== DEBUG 从plan读取镜像 ===="
           echo "IMG = ${IMG}"
-          rm -rf ./docker-image.tar
+          rm -rf ./docker-image.tar ./oci-image
+          mkdir -p ./oci-image
           
           docker pull "${IMG}"
           docker save -o ./docker-image.tar "${IMG}"
-          umoci unpack --rootless --image docker-archive:./docker-image.tar "${TMP_ROOTFS}"
+          skopeo copy docker-archive:./docker-image.tar oci:./oci-image
+          rm ./docker-image.tar
+
+          umoci unpack --rootless --image ./oci-image "${TMP_ROOTFS}"
 
           pending_ids=$(yq -r '[.chunks[] | select(.status == "pending") | .id] | .[:4] | join(" ")' "${PLAN_PATH}")
           if [ -z "${pending_ids}" ]; then
