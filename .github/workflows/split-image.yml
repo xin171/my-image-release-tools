@@ -23,10 +23,12 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y skopeo umoci coreutils jq zstd git
-          wget https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64 -O ~/.local/bin/yq
-          chmod +x ~/.local/bin/yq
-          echo "$HOME/.local/bin" >> $GITHUB_PATH
-          which yq
+          
+          mkdir -p /usr/local/bin
+          wget -v https://github.com/mikefarah/yq/releases/download/v4.44.3/yq_linux_amd64 -O /usr/local/bin/yq
+          chmod +x /usr/local/bin/yq
+          
+          yq --version
 
       - name: 初始化模式 - 解析镜像、生成分片计划 plan.yaml
         if: ${{ github.event.inputs.src_img != '' }}
